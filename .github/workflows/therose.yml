@@ -17,7 +17,7 @@ jobs:
           python-version: "3.12"
 
       - name: 📦 安装依赖
-        run: pip install seleniumbase requests --retries 5 --timeout 60
+        run: pip install playwright requests --retries 5 --timeout 60
 
       - name: 📦 修复 apt 源
         run: |
@@ -39,7 +39,7 @@ jobs:
             timeout 3 getent hosts "$h" 2>/dev/null | head -1 || echo "解析失败"
           done
 
-      - name: 📦 安装 Chrome 和 UC 驱动
+      - name: 📦 安装 Chrome 与 Xvfb
         timeout-minutes: 10
         run: |
           # 系统包按需安装：ubuntu-24.04 镜像自带 xvfb/xauth/unzip/curl/wget/jq/Chrome，
@@ -50,18 +50,14 @@ jobs:
           if [ -s /tmp/ensure-apt.sh ]; then
             bash /tmp/ensure-apt.sh --need "google-chrome Xvfb xauth" --pkgs "google-chrome-stable xvfb xauth"
           fi
-          seleniumbase install uc_driver > /tmp/uc_driver_install.log 2>&1 || {
-            cat /tmp/uc_driver_install.log
-            exit 1
-          }
-          echo "[INFO] UC 驱动已准备"
+          google-chrome --version || { echo "::error::Chrome 不可用"; exit 1; }
 
       - name: 🌐 安装并启动代理
         env:
-          PROXY_LINK: ${{ secrets.TheRose_Proxy }}
+          PROXY_LINK: ${{ secrets.THEROSE_PROXY }}
         run: |
           if [ -z "${PROXY_LINK}" ]; then
-            echo "[WARN] TheRose_Proxy 未配置，将直连访问"
+            echo "[WARN] THEROSE_PROXY 未配置，将直连访问（机房出口过盾大概率失败）"
             echo "PROXY_SERVER=" >> "$GITHUB_ENV"
             exit 0
           fi
@@ -107,7 +103,7 @@ jobs:
                   if query.get("host"): headers["Host"] = query["host"]
                   stream_settings["wsSettings"] = {"path": query.get("path", "/"), "headers": headers}
               elif transport_type == "http":
-                  stream_settings["httpSettings"] = {"host": [h for h in query.get("host", "").split(",") if h], "path": query.get("path", "/")}
+                  stream_settings["httpSettings"] = {"host": [h for h in query.get("host", "").split(",") if h], "path": query.get("path", "")}
               elif transport_type == "grpc":
                   stream_settings["grpcSettings"] = {"serviceName": query.get("serviceName", ""), "authority": query.get("authority", "")}
               return stream_settings
@@ -180,11 +176,11 @@ jobs:
             IP=$(curl -fsS --max-time 15 --proxy "${PROXY_SERVER}" https://api.ipify.org)
             MASKED=$(echo "$IP" | sed 's/\.[0-9]*\.[0-9]*\./.xxx.xxx./')
             echo "[INFO] 代理出口 IP: $MASKED"
-            echo "[INFO] 检查 TheRose 面板可访问..."
-            curl -sSI --connect-timeout 10 --max-time 30 --proxy "${PROXY_SERVER}" https://client.therose.cloud/login | sed -n '1,8p' || echo "[WARN] HTTP 预检失败，将交由浏览器继续尝试"
+            echo "[INFO] 检查 TheRose 站可访问..."
+            curl -sSI --connect-timeout 10 --max-time 30 --proxy "${PROXY_SERVER}" https://therose.cloud/login | sed -n '1,8p' || echo "[WARN] HTTP 预检失败，将交由浏览器继续尝试"
           else
-            echo "[INFO] 直连模式，检查 TheRose 面板可访问..."
-            curl -sSI --connect-timeout 10 --max-time 30 https://client.therose.cloud/login | sed -n '1,8p' || echo "[WARN] HTTP 预检失败，将交由浏览器继续尝试"
+            echo "[INFO] 直连模式，检查 TheRose 站可访问..."
+            curl -sSI --connect-timeout 10 --max-time 30 https://therose.cloud/login | sed -n '1,8p' || echo "[WARN] HTTP 预检失败，将交由浏览器继续尝试"
           fi
 
       - name: 📥 下载私库脚本
@@ -199,14 +195,54 @@ jobs:
             "https://api.github.com/repos/aoi675145/scripts/contents/scripts/therose/therose.py?ref=main" \
             --output /tmp/therose.py
           test -s /tmp/therose.py
+          curl --fail --location --silent --show-error \
+            --connect-timeout 15 --max-time 60 --retry 3 --retry-delay 2 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github.raw+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/aoi675145/scripts/contents/scripts/therose/cron-job.txt?ref=main" \
+            --output /tmp/cron-job.txt || echo "[WARN] 私库没有 cron-job.txt，本轮不会写回排期"
 
       - name: 🚀 执行续期
         env:
-          TheRose: ${{ secrets.TheRose }}
+          TheRose: ${{ secrets.THEROSE }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           PROXY_SERVER: ${{ env.PROXY_SERVER }}
-        run: xvfb-run python /tmp/therose.py
+        run: |
+          set -o pipefail
+          xvfb-run -a -s "-screen 0 1280x900x24" python3 /tmp/therose.py 2>&1 | tee /tmp/renew.log
+
+      - name: 💾 回写续期状态（下次可续期时间）
+        if: always()
+        env:
+          REPO_TOKEN: ${{ secrets.REPO_TOKEN }}
+        run: |
+          SRC="/tmp/state.json"
+          if [ ! -s "$SRC" ]; then
+            echo "[SKIP] 本次没有 state.json"
+            exit 0
+          fi
+          rm -rf state-repo
+          git clone --depth 1 "https://x-access-token:${REPO_TOKEN}@github.com/aoi675145/scripts.git" state-repo
+          cd state-repo
+          mkdir -p scripts/therose
+          cp "$SRC" scripts/therose/state.json
+          git add scripts/therose/state.json
+          if git diff --cached --quiet; then
+            echo "[SKIP] state.json 未变化"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore(therose): 更新下次可续期时间"
+          git push || echo "[WARN] push failed，下次会重新计算"
+
+      - name: 🧹 清理代理
+        if: always()
+        run: |
+          pkill -f xray 2>/dev/null || true
+          rm -f xray-config.json xray.log Xray-linux-64.zip
 
       - name: 🧹 清理运行记录
         uses: Mattraks/delete-workflow-runs@v2
