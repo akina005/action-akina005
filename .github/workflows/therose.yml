@@ -213,31 +213,6 @@ jobs:
           set -o pipefail
           xvfb-run -a -s "-screen 0 1280x900x24" python3 /tmp/therose.py 2>&1 | tee /tmp/renew.log
 
-      - name: 💾 回写续期状态（下次可续期时间）
-        if: always()
-        env:
-          REPO_TOKEN: ${{ secrets.REPO_TOKEN }}
-        run: |
-          SRC="/tmp/state.json"
-          if [ ! -s "$SRC" ]; then
-            echo "[SKIP] 本次没有 state.json"
-            exit 0
-          fi
-          rm -rf state-repo
-          git clone --depth 1 "https://x-access-token:${REPO_TOKEN}@github.com/aoi675145/scripts.git" state-repo
-          cd state-repo
-          mkdir -p scripts/therose
-          cp "$SRC" scripts/therose/state.json
-          git add scripts/therose/state.json
-          if git diff --cached --quiet; then
-            echo "[SKIP] state.json 未变化"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git commit -m "chore(therose): 更新下次可续期时间"
-          git push || echo "[WARN] push failed，下次会重新计算"
-
       - name: 🧹 清理代理
         if: always()
         run: |
