@@ -13,10 +13,17 @@
 import json
 import os
 import sys
+import time
+import urllib.error
 import urllib.request
 
 BASE = "https://dash.blackhost.pl"
 PAT_FILE = os.path.join("private-repo", "scripts", "blackhost", "apikey.txt")
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36")
+# 边缘 5xx / WAF 403 都是瞬时的，预检自己重试几次比整轮 fail-open 更省时间
+RETRY_CODES = {403, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524}
+BACKOFF = (3, 10, 20)
 
 
 def out(key, val):
@@ -41,17 +48,30 @@ def load_pat():
 
 
 def get(path, pat):
-    req = urllib.request.Request(
-        BASE + path,
-        headers={
-            "Authorization": f"Bearer {pat}",
-            "Accept": "application/json",
-            # 面板在 Cloudflare 后面，python-urllib 的默认 UA 会被 403
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) blackhost-gate/1.0",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        return json.loads(resp.read().decode())
+    plan = (0,) + BACKOFF
+    last = "unknown"
+    for wait in plan:
+        if wait:
+            time.sleep(wait)
+        req = urllib.request.Request(
+            BASE + path,
+            headers={
+                "Authorization": f"Bearer {pat}",
+                "Accept": "application/json",
+                # 面板在 Cloudflare 后面，默认 UA 会被 WAF 挡（403 / 1010）
+                "User-Agent": UA,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            last = f"HTTP {e.code}"
+            if e.code not in RETRY_CODES:
+                raise
+        except Exception as e:
+            last = str(e)[:80]
+    raise RuntimeError(f"{path} 重试 {len(plan)} 次仍失败: {last}")
 
 
 def main():
